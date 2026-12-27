@@ -1,427 +1,291 @@
 /**
- * @file
- * The main scene.
+ * Earth scene — Explore Space. Monitor Weather. All in One Place.
+ *
+ * Rebuilt on modern Three.js (ES modules via CDN import map).
+ * The old version loaded three.min.js, OrbitControls and all Earth
+ * textures from a CodePen S3 bucket (s.cdpn.io/123879) that now
+ * returns 403 Forbidden, so the page stayed blank.
  */
 
-/**
- * Define constants.
- */
-const TEXTURE_PATH = 'https://s3-us-west-2.amazonaws.com/s.cdpn.io/123879/';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-/**
- * Create the animation request.
- */
-if (!window.requestAnimationFrame) {
-  window.requestAnimationFrame = (function() {
-    return window.mozRequestAnimationFrame ||
-    window.msRequestAnimationFrame ||
-    window.oRequestAnimationFrame ||
-    window.webkitRequestAnimationFrame ||
-    function (callback, element) {
-      // 60 FPS
-      window.setTimeout(callback, 1000 / 60);
-    };
-  })();
-}
+const EARTH_RADIUS = 80;
 
-/**
- * Set our global variables.
- */
-var camera,
-    scene,
-    renderer,
-    effect,
-    controls,
-    element,
-    container,
-    sphere,
-    sphereCloud,
-    rotationPoint,
-    userMarker,
-    indiaMarker,
-    raycaster,
-    mouse;
-
-var degreeOffset = 90;
-var earthRadius = 80;
-
-// Latitude and Longitude of India (approximate center)
+// Latitude and longitude of India (approximate center).
 const INDIA_LAT = 20.5937;
 const INDIA_LON = 78.9629;
 
-var getEarthRotation = function() {
-  // Get the current time.
-  var d = new Date();
-  var h = d.getUTCHours();
-  var m = d.getUTCMinutes();
+// Earth textures from the three-globe package on unpkg (CORS-enabled).
+const TEXTURE_BASE = 'https://unpkg.com/three-globe@2.31.0/example/img/';
+const EARTH_TEXTURE = TEXTURE_BASE + 'earth-day.jpg';
+const EARTH_BUMP = TEXTURE_BASE + 'earth-topology.png';
 
-  // Calculate total minutes.
-  var minutes = h * 60;
-  minutes += m;
+const container = document.getElementById('container');
+const loadingEl = document.getElementById('loading');
+const loadingText = document.getElementById('loading-text');
 
-  // Turn minutes into degrees.
-  degrees = minutes/3.9907;
-
-  // Add an offset to match UTC time.
-  degrees += degreeOffset;
-  return degrees;
+function hideLoading() {
+  if (loadingEl) loadingEl.classList.add('done');
 }
 
-var degrees = getEarthRotation();
-
-// Calculate Earth's rotation position.
-setInterval(function() {
-  // Get the current time.
-  var d = new Date();
-  var h = d.getUTCHours();
-  var m = d.getUTCMinutes();
-
-  // Calculate total minutes.
-  var minutes = h * 60;
-  minutes += m;
-
-  // Turn minutes into degrees.
-  degrees = minutes/3.9907;
-
-  // Add an offset to match UTC time.
-  degrees += degreeOffset;
-}, 60000);
-
-init();
-animate();
-
-/**
- * Convert lat/lon to 3D Cartesian coordinates on sphere surface.
- * lat, lon in degrees
- */
-function latLonToVector3(lat, lon, radius) {
-  var phi = (90 - lat) * (Math.PI / 180);
-  var theta = (lon + 180) * (Math.PI / 180);
-
-  var x = -radius * Math.sin(phi) * Math.cos(theta);
-  var y = radius * Math.cos(phi);
-  var z = radius * Math.sin(phi) * Math.sin(theta);
-
-  return new THREE.Vector3(x, y, z);
+function showLoadingError(message) {
+  if (loadingText) loadingText.textContent = message;
 }
 
-/**
- * Initializer function.
- */
-function init() {
-  // Build the container
-  container = document.createElement( 'div' );
-  document.body.appendChild( container );
+// --- Renderer -------------------------------------------------------------
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+} catch (err) {
+  showLoadingError('WebGL is not available in this browser, so the 3D Earth cannot load.');
+  throw err;
+}
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+container.appendChild(renderer.domElement);
 
-  // Create the scene.
-  scene = new THREE.Scene();
+// --- Scene & camera -------------------------------------------------------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  45,
+  window.innerWidth / window.innerHeight,
+  1,
+  10000
+);
+camera.position.set(0, 40, EARTH_RADIUS * 3.2);
 
-  // Create a rotation point.
-  baseRotationPoint = new THREE.Object3D();
-  baseRotationPoint.position.set( 0, 0, 0 );
-  scene.add( baseRotationPoint );
-  
-  // Create world rotation point.
-  worldRotationPoint = new THREE.Object3D();
-  worldRotationPoint.position.set( 0, 0, 0 );
-  scene.add( worldRotationPoint );
+// --- Controls -------------------------------------------------------------
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.enablePan = false;
+controls.minDistance = EARTH_RADIUS * 1.6;
+controls.maxDistance = EARTH_RADIUS * 8;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.5;
 
-  rotationPoint = new THREE.Object3D();
-  rotationPoint.position.set( 0, 0, earthRadius * 4 );
-  baseRotationPoint.add( rotationPoint );
+// Pause auto-rotation while the user is dragging, resume shortly after.
+let resumeTimer = null;
+controls.addEventListener('start', () => {
+  controls.autoRotate = false;
+  if (resumeTimer) clearTimeout(resumeTimer);
+});
+controls.addEventListener('end', () => {
+  resumeTimer = setTimeout(() => { controls.autoRotate = true; }, 3000);
+});
 
-  // Create the camera.
-  camera = new THREE.PerspectiveCamera(
-   45, // Angle
-    window.innerWidth / window.innerHeight, // Aspect Ratio.
-    1, // Near view.
-    10000 // Far view.
+// --- Lights ---------------------------------------------------------------
+scene.add(new THREE.AmbientLight(0x8899bb, 0.9));
+const sun = new THREE.DirectionalLight(0xffeecc, 2.2);
+sun.position.set(-400, 120, 250);
+scene.add(sun);
+
+// --- Earth ----------------------------------------------------------------
+const earthGroup = new THREE.Group();
+scene.add(earthGroup);
+
+const earthMaterial = new THREE.MeshPhongMaterial({
+  color: 0x2a5f9e, // fallback colour shown until/if the texture loads
+  shininess: 18,
+  specular: new THREE.Color(0x333333),
+});
+const earth = new THREE.Mesh(
+  new THREE.SphereGeometry(EARTH_RADIUS, 64, 64),
+  earthMaterial
+);
+earthGroup.add(earth);
+
+const textureLoader = new THREE.TextureLoader();
+textureLoader.setCrossOrigin('anonymous');
+
+let textureSettled = false;
+function settleTexture() {
+  if (textureSettled) return;
+  textureSettled = true;
+  hideLoading();
+}
+// Never leave the spinner up forever, even on a slow connection.
+setTimeout(settleTexture, 8000);
+
+textureLoader.load(
+  EARTH_TEXTURE,
+  (texture) => {
+    texture.colorSpace = THREE.SRGBColorSpace;
+    earthMaterial.map = texture;
+    earthMaterial.color.set(0xffffff);
+    earthMaterial.needsUpdate = true;
+    settleTexture();
+  },
+  undefined,
+  () => {
+    // Texture failed: keep the coloured globe so the page still works.
+    console.warn('Earth texture failed to load; showing fallback globe.');
+    settleTexture();
+  }
+);
+
+textureLoader.load(EARTH_BUMP, (bump) => {
+  earthMaterial.bumpMap = bump;
+  earthMaterial.bumpScale = 0.6;
+  earthMaterial.needsUpdate = true;
+});
+
+// --- Atmosphere glow ------------------------------------------------------
+function makeGlowTexture() {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const gradient = ctx.createRadialGradient(
+    size / 2, size / 2, size * 0.32,
+    size / 2, size / 2, size * 0.5
   );
-  rotationPoint.add( camera );
+  gradient.addColorStop(0, 'rgba(80, 160, 255, 0.55)');
+  gradient.addColorStop(0.7, 'rgba(60, 130, 255, 0.18)');
+  gradient.addColorStop(1, 'rgba(60, 130, 255, 0)');
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, size, size);
+  return new THREE.CanvasTexture(canvas);
+}
+const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: makeGlowTexture(),
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+}));
+glow.scale.set(EARTH_RADIUS * 2.9, EARTH_RADIUS * 2.9, 1);
+scene.add(glow);
 
-  // Build the renderer.
-  renderer = new THREE.WebGLRenderer();
-  element = renderer.domElement;
-  renderer.setSize( window.innerWidth, window.innerHeight );
-  renderer.shadowMap.enabled;
-  container.appendChild( element );
-
-  // Build the controls.
-  controls = new THREE.OrbitControls( camera, element );
-  controls.enablePan = true;
-  controls.enableZoom = true; 
-  controls.maxDistance = earthRadius * 8;
-  controls.minDistance = earthRadius * 2;
-  controls.target.copy( new THREE.Vector3( 0, 0, -1 * earthRadius * 4 ));
-
-  function setOrientationControls(e) {
-    if (!e.alpha) {
-     return;
-    }
-
-    controls = new THREE.DeviceOrientationControls( camera );
-    controls.connect();
-
-    window.removeEventListener('deviceorientation', setOrientationControls, true);
+// --- Stars ----------------------------------------------------------------
+function addStars(count = 2500) {
+  const positions = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const r = 1500 + Math.random() * 2000;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+    positions[i * 3 + 1] = r * Math.cos(phi);
+    positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
   }
-  window.addEventListener('deviceorientation', setOrientationControls, true);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const stars = new THREE.Points(geometry, new THREE.PointsMaterial({
+    color: 0xffffff,
+    size: 2.2,
+    sizeAttenuation: false,
+    transparent: true,
+    opacity: 0.85,
+  }));
+  scene.add(stars);
+}
+addStars();
 
-  // Ambient lights
-  var ambient = new THREE.AmbientLight( 0x222222 );
-  scene.add( ambient );
-
-  // The sun.
-  var light = new THREE.PointLight( 0xffeecc, 1, 5000 );
-  light.position.set( -400, 0, 100 );
-  scene.add( light );
-
-  // Since the sun is much bigger than a point of light, add four fillers.
-  var light2 = new THREE.PointLight( 0xffffff, 0.6, 4000 );
-  light2.position.set( -400, 0, 250 );
-  scene.add( light2 );
-
-  var light3 = new THREE.PointLight( 0xffffff, 0.6, 4000 );
-  light3.position.set( -400, 0, -150 );
-  scene.add( light3 );
-
-  var light4 = new THREE.PointLight( 0xffffff, 0.6, 4000 );
-  light4.position.set( -400, 150, 100 );
-  scene.add( light4 );
-
-  var light5 = new THREE.PointLight( 0xffffff, 0.6, 4000 );
-  light5.position.set( -400, -150, 100 );
-  scene.add( light5 );
-
-  // Add the Earth sphere model.
-  var geometry = new THREE.SphereGeometry( earthRadius, 128, 128 );
-
-  // Create the Earth materials. 
-  loader = new THREE.TextureLoader();
-  loader.setCrossOrigin( 'https://s.codepen.io' );
-  var texture = loader.load( TEXTURE_PATH + 'ColorMap.jpg' );
-
-  var bump = null;
-  bump = loader.load( TEXTURE_PATH + 'Bump.jpg' );
-
-  var spec = null;
-  spec = loader.load( TEXTURE_PATH + 'SpecMask.jpg' );
-
-  var material = new THREE.MeshPhongMaterial({
-    color: "#ffffff",
-    shininess: 5,
-    map: texture,
-    specularMap: spec,
-    specular: "#666666",
-    bumpMap: bump,
-  });
-
-  sphere = new THREE.Mesh( geometry, material );
-  sphere.position.set( 0, 0, 0 );
-  sphere.rotation.y = Math.PI;
-
-  // Focus initially on the prime meridian.
-  sphere.rotation.y = -1 * (8.7 * Math.PI / 17);
-
-  // Add the Earth to the scene.
-  worldRotationPoint.add( sphere );
-
-  // Add the Earth sphere model.
-  var geometryCloud = new THREE.SphereGeometry( earthRadius + 0.2, 128, 128 );
-
-  loader = new THREE.TextureLoader();
-  loader.setCrossOrigin( 'https://s.codepen.io' );
-  var alpha = loader.load( TEXTURE_PATH + "alphaMap.jpg" );
-
-  var materialCloud = new THREE.MeshPhongMaterial({
-    alphaMap: alpha,
-  });
-
-  materialCloud.transparent = true;
-
-  sphereCloud = new THREE.Mesh( geometryCloud, materialCloud );
-  scene.add( sphereCloud );
-
-  // Create a glow effect.
-  loader = new THREE.TextureLoader();
-  loader.setCrossOrigin( 'https://s.codepen.io' );
-  var glowMap = loader.load( TEXTURE_PATH + "glow.png" );
-  
-  // Create the sprite to add the glow effect.
-  var spriteMaterial = new THREE.SpriteMaterial({
-    map: glowMap,
-    color: 0x0099ff,
-    transparent: false,
-    blending: THREE.AdditiveBlending
-  });
-  var sprite = new THREE.Sprite( spriteMaterial );
-  sprite.scale.set( earthRadius * 2.5, earthRadius * 2.5, 1.0);
-  sphereCloud.add(sprite);
-
-  // Add the skymap.
-  addSkybox();
-
-  // Add India marker.
-  indiaMarker = createMarker(0xff9933, INDIA_LAT, INDIA_LON);
-  indiaMarker.name = "India"; // Name for identification
-  sphere.add(indiaMarker);
-
-  // Ask user for live location and add user marker if allowed
-  if (navigator.geolocation) {
-    navigator.geolocation.getCurrentPosition(function(position){
-      const lat = position.coords.latitude;
-      const lon = position.coords.longitude;
-      userMarker = createMarker(0x3399ff, lat, lon);
-      userMarker.name = "UserLocation";
-      sphere.add(userMarker);
-    }, function(error){
-      console.warn('Live location not allowed or unavailable. Only India marker shown.');
-    });
-  } else {
-    console.warn('Geolocation not supported by this browser.');
-  }
-  
-  // Setup raycaster and mouse vector for object picking
-  raycaster = new THREE.Raycaster();
-  mouse = new THREE.Vector2();
-
-  // Add event listener for click on renderer DOM element
-  renderer.domElement.addEventListener('click', onDocumentMouseClick, false);
-
-  window.addEventListener('resize', onWindowResize, false);
+// --- Markers --------------------------------------------------------------
+function latLonToVector3(lat, lon, radius) {
+  const phi = (90 - lat) * (Math.PI / 180);
+  const theta = (lon + 180) * (Math.PI / 180);
+  return new THREE.Vector3(
+    -radius * Math.sin(phi) * Math.cos(theta),
+    radius * Math.cos(phi),
+    radius * Math.sin(phi) * Math.sin(theta)
+  );
 }
 
-/**
- * Create a colored marker sphere at given lat/lon on Earth sphere.
- * color: hex number for sphere color
- * lat, lon in degrees
- */
-function createMarker(color, lat, lon) {
-  var markerGeometry = new THREE.SphereGeometry(2.5, 16, 16);
-  var markerMaterial = new THREE.MeshBasicMaterial( { color: color } );
-  var marker = new THREE.Mesh(markerGeometry, markerMaterial);
-
-  var position = latLonToVector3(lat, lon, earthRadius + 1);
-  marker.position.copy(position);
-
+function createMarker(color, lat, lon, name) {
+  const marker = new THREE.Mesh(
+    new THREE.SphereGeometry(2.2, 16, 16),
+    new THREE.MeshBasicMaterial({ color })
+  );
+  marker.position.copy(latLonToVector3(lat, lon, EARTH_RADIUS + 1.2));
+  marker.name = name;
+  earth.add(marker);
   return marker;
 }
 
-/**
- * Handle mouse click event to detect marker click
- */
-function onDocumentMouseClick(event) {
-  event.preventDefault();
+const indiaMarker = createMarker(0xff9933, INDIA_LAT, INDIA_LON, 'India');
 
-  // Calculate mouse position in normalized device coordinates (-1 to +1)
-  const rect = renderer.domElement.getBoundingClientRect();
-  mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+// Start facing India so the marker is visible right away.
+earthGroup.rotation.y = -Math.atan2(indiaMarker.position.x, indiaMarker.position.z);
 
-  // Update the picking ray with the camera and mouse position
-  raycaster.setFromCamera(mouse, camera);
+// Pulsing ring around the India marker so it is easy to spot.
+const indiaRing = new THREE.Mesh(
+  new THREE.RingGeometry(3.2, 3.9, 32),
+  new THREE.MeshBasicMaterial({
+    color: 0xff9933,
+    transparent: true,
+    opacity: 0.8,
+    side: THREE.DoubleSide,
+  })
+);
+indiaRing.position.copy(indiaMarker.position);
+indiaRing.lookAt(indiaMarker.position.clone().multiplyScalar(2));
+earth.add(indiaRing);
 
-  // Calculate objects intersecting the picking ray
-  const intersects = raycaster.intersectObjects([indiaMarker], true);
-
-  if (intersects.length > 0) {
-    // User clicked on India marker
-    window.location.href = "weather.html";
-  }
+// User's live location marker (only if they allow geolocation).
+if (navigator.geolocation) {
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      createMarker(
+        0x3399ff,
+        position.coords.latitude,
+        position.coords.longitude,
+        'UserLocation'
+      );
+    },
+    () => console.warn('Live location not allowed. Only the India marker is shown.')
+  );
 }
 
-/**
- * Events to fire upon window resizing.
- */
-function onWindowResize() {
+// --- India marker click -> weather dashboard ------------------------------
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+let downX = 0;
+let downY = 0;
+
+renderer.domElement.addEventListener('pointerdown', (event) => {
+  downX = event.clientX;
+  downY = event.clientY;
+});
+
+renderer.domElement.addEventListener('pointerup', (event) => {
+  // Ignore drags; only treat a near-stationary tap/click as a marker click.
+  if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) return;
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointer, camera);
+
+  // Slightly generous hit area around the small marker.
+  raycaster.params.Points = { threshold: 4 };
+  const hits = raycaster.intersectObjects([indiaMarker, indiaRing], false);
+  if (hits.length > 0) {
+    window.location.href = 'weather.html';
+  }
+});
+
+// --- Resize & render loop -------------------------------------------------
+window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-}
+});
 
-/**
- * Add the sun to the scene.
- */
-function createSun() {
-  // Add the Sun sphere model.
-  var sunGeometry = new THREE.SphereGeometry( 100, 16, 16 );
-
-  // Create the Sun materials.
-  var sunMaterial = new THREE.MeshLambertMaterial({
-    color: '#ffff55',
-    emissive: '#ffff55',
-  });
-
-  sun = new THREE.Mesh( sunGeometry, sunMaterial );
-  sun.castShadow = false;
-  sun.receiveShadow = false;
-  sun.position.set( -9500, 0, 0 );
-  sun.rotation.y = Math.PI;
-
-  // Add the Sun to the scene.
-  scene.add( sun );
-}
-
-createSun();
-
-/**
- * Updates to apply to the scene while running.
- */
-function update() {
-  camera.updateProjectionMatrix();
-  worldRotationPoint.rotation.y = degrees * Math.PI/180;
-  sphereCloud.rotation.y += 0.00025;
-  baseRotationPoint.rotation.y -= 0.00025;
-}
-
-/**
- * Render the scene.
- */
-function render() {
-  renderer.render(scene, camera);
-}
-
-/**
- * Animate the scene.
- */
+const clock = new THREE.Clock();
 function animate() {
   requestAnimationFrame(animate);
-  update();
-  render();
+  const t = clock.getElapsedTime();
+
+  // Slow self-rotation of the globe (controls auto-rotate the camera too).
+  earth.rotation.y += 0.0002;
+
+  // Pulse the India ring.
+  const pulse = 1 + Math.sin(t * 3) * 0.25;
+  indiaRing.scale.set(pulse, pulse, 1);
+  indiaRing.material.opacity = 0.55 + Math.sin(t * 3) * 0.3;
+
+  controls.update();
+  renderer.render(scene, camera);
 }
-
-function addSkybox() {
-  var urlPrefix = TEXTURE_PATH;
-  var urls = [
-    urlPrefix + 'test.jpg',
-    urlPrefix + 'test.jpg',
-    urlPrefix + 'test.jpg',
-    urlPrefix + 'test.jpg',
-    urlPrefix + 'test.jpg',
-    urlPrefix + 'test.jpg',
-  ];
-
-  var loader = new THREE.CubeTextureLoader();
-  loader.setCrossOrigin( 'https://s.codepen.io' );
-  
-  var textureCube = loader.load( urls );
-  textureCube.format = THREE.RGBFormat;
-
-  var shader = THREE.ShaderLib[ "cube" ];
-  shader.uniforms[ "tCube" ].value = textureCube;
-
-  var material = new THREE.ShaderMaterial( {
-    fragmentShader: shader.fragmentShader,
-    vertexShader: shader.vertexShader,
-    uniforms: shader.uniforms,
-    depthWrite: false,
-    side: THREE.BackSide
-  } );
-
-  var geometry = new THREE.BoxGeometry( 2000, 2000, 2000 );
-
-  var skybox = new THREE.Mesh( geometry, material );
-  //skybox.position.x = -30;
-
-  scene.add( skybox );
-}
-
+animate();
